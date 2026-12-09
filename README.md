@@ -25,4 +25,4 @@ weekly_goal: 4
 - [x] Pestaña **Hoy**: rutina del día, casillas, peso por ejercicio (propone el último usado), Guardar sesión y Sesión libre
 - [x] Pestaña **Plan**: montar la semana desde el catálogo (buscar, filtrar por grupo, crear ejercicios, ordenar, copiar a otro día); se repite cada semana
 - [x] Se adapta a PC (columnas) y móvil (un día cada vez)
-- [ ] Pestaña **Progreso**: cifras de la semana, gráfica de 12 semanas e historial
+- [x] Pestaña **Progreso**: sesiones y minutos de la semana, racha de semanas cumpliendo el objetivo, total del mes, gráfica de 12 semanas e historial (ver, editar y borrar sesiones)

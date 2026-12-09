@@ -16,10 +16,13 @@
  *   weekly_goal: 4
  */
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 // Índice 0 = lunes.
 const WEEK = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
 const WEEK_SHORT = ["L", "M", "X", "J", "V", "S", "D"];
+const WEEK_ABBR = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+const MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const MONTHS_LONG = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
 const BYDAY = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 const FREE_TYPES = ["Fuerza", "Cardio", "Movilidad", "Deporte", "Otro"];
 const GROUPS = ["pecho", "espalda", "hombro", "bíceps", "tríceps", "cuádriceps", "isquios", "glúteo", "gemelo", "core"];
@@ -68,6 +71,7 @@ class EntrenosCard extends HTMLElement {
       form: null, saving: false, toast: null,
       week: null, weekLoading: false, planDay: weekIndex(new Date()), catalog: null,
       picker: null, // {day, q, group, added}
+      history: null, progLoading: false, progError: null, openSession: null, edit: null,
     };
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this._render();
@@ -109,7 +113,7 @@ class EntrenosCard extends HTMLElement {
     this._toastT = setTimeout(() => { s.toast = null; this._render(); }, ms);
   }
 
-  _storeKey() { return `entrenos-card:${this._day}`; }
+  _storeKey() { return `entrenos-card:v2:${this._day}`; }
 
   // ---------- Hoy ----------
 
@@ -253,6 +257,177 @@ class EntrenosCard extends HTMLElement {
     this._state.catalog.push({ name, group });
   }
 
+  // ---------- Progreso ----------
+
+  async _loadProgress() {
+    const s = this._state;
+    s.progLoading = true; s.progError = null; this._render();
+    try {
+      const now = new Date();
+      const thisMonday = mondayOf(now);
+      const start = addDays(thisMonday, -7 * 52);
+      const events = await this._eventsFull(this._config.history_calendar, start, addDays(startOfDay(now), 1));
+      s.history = (events || [])
+        .filter((e) => e.start && e.start.dateTime)
+        .map((e) => {
+          const st = new Date(e.start.dateTime), en = new Date((e.end && e.end.dateTime) || e.start.dateTime);
+          const lines = String(e.description || "").split("\n");
+          const notesLine = lines.find((l) => /^notas:/i.test(l.trim()));
+          return {
+            uid: e.uid, recurrence_id: e.recurrence_id || null, summary: e.summary || "Sesión", start: st, end: en,
+            minutes: Math.max(0, Math.round((en - st) / 60000)),
+            items: parseLines(e.description), notes: notesLine ? notesLine.trim().replace(/^notas:\s*/i, "") : "",
+          };
+        })
+        .sort((a, b) => b.start - a.start);
+    } catch (e) {
+      s.progError = e && e.message ? e.message : String(e);
+    }
+    s.progLoading = false; this._render();
+  }
+
+  _stats() {
+    const s = this._state, goal = Number(this._config.weekly_goal) || 4;
+    const now = new Date(), thisMonday = mondayOf(now);
+    const weeks = [];
+    for (let w = 0; w < 52; w++) weeks.push({ monday: addDays(thisMonday, -7 * w), count: 0, minutes: 0 });
+    for (const h of s.history) {
+      const w = Math.round((thisMonday - mondayOf(h.start)) / (7 * 86400000));
+      if (w >= 0 && w < 52) { weeks[w].count++; weeks[w].minutes += h.minutes; }
+    }
+    let streak = 0;
+    for (let w = 0; w < 52; w++) {
+      if (weeks[w].count >= goal) streak++;
+      else if (w === 0) continue; // la semana en curso no rompe la racha
+      else break;
+    }
+    const monthKey = ymd(now).slice(0, 7);
+    const month = s.history.filter((h) => ymd(h.start).slice(0, 7) === monthKey).length;
+    return { goal, week: weeks[0], streak, month, last12: weeks.slice(0, 12).reverse() };
+  }
+
+  _renderProgreso() {
+    const s = this._state;
+    if (s.progLoading && !s.history) return `<div class="empty"><p class="muted">Cargando…</p></div>`;
+    if (s.progError) return `<div class="empty"><p>No he podido leer el historial.</p><p class="muted">${esc(s.progError)}</p><button class="btn" data-act="reload-prog">Reintentar</button></div>`;
+    const st = this._stats();
+    const short = (d) => `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+    const tiles = `<div class="tiles">
+      <div class="tile"><span class="tl">Esta semana</span><span class="tv">${st.week.count}<small> / ${st.goal}</small></span><span class="ts">sesiones</span></div>
+      <div class="tile"><span class="tl">Minutos</span><span class="tv">${st.week.minutes}</span><span class="ts">esta semana</span></div>
+      <div class="tile"><span class="tl">Racha</span><span class="tv">${st.streak}</span><span class="ts">${st.streak === 1 ? "semana" : "semanas"} cumpliendo</span></div>
+      <div class="tile"><span class="tl">${cap(MONTHS_LONG[new Date().getMonth()])}</span><span class="tv">${st.month}</span><span class="ts">sesiones</span></div>
+    </div>`;
+
+    const max = Math.max(st.goal, ...st.last12.map((w) => w.count), 1);
+    const goalPct = (st.goal / max) * 100;
+    const chart = `<section class="panel chart-panel">
+      <h3>Sesiones por semana</h3>
+      <p class="muted small">${s.history.length ? `Últimas 12 semanas. La línea marca el objetivo de ${st.goal}.` : "Las barras irán apareciendo a medida que guardes sesiones."}</p>
+      <div class="chart" role="img" aria-label="Sesiones por semana en las últimas 12 semanas">
+        <div class="plot">
+          <div class="goal" style="bottom:${goalPct}%"><span>${st.goal}</span></div>
+          ${st.last12.map((w, i) => {
+            const cur = i === st.last12.length - 1;
+            const tip = `Semana del ${short(w.monday)}: ${w.count} ${w.count === 1 ? "sesión" : "sesiones"}, ${w.minutes} min`;
+            return `<div class="col" title="${esc(tip)}">${cur && w.count ? `<span class="val">${w.count}</span>` : ""}<div class="b ${cur ? "cur" : ""}" style="height:${(w.count / max) * 100}%"></div></div>`;
+          }).join("")}
+        </div>
+        <div class="xl">${st.last12.map((w, i) => `<span>${i === st.last12.length - 1 ? "Esta" : (i % 2 ? "" : short(w.monday))}</span>`).join("")}</div>
+      </div>
+    </section>`;
+
+    const limit = s.histLimit || 10;
+    const recent = s.history.slice(0, limit);
+    const list = recent.length ? `<ul class="hist">${recent.map((h) => {
+      const open = s.openSession === h.uid;
+      const when = `${WEEK_ABBR[weekIndex(h.start)]} ${short(h.start)} · ${pad(h.start.getHours())}:${pad(h.start.getMinutes())} · ${h.minutes} min`;
+      return `<li class="${open ? "open" : ""}">
+        <button class="hrow" data-open="${esc(h.uid)}" aria-expanded="${open}">
+          <span class="hmain"><span class="hname">${esc(h.summary)}</span><span class="muted small">${when}</span></span>
+          <span class="muted small">${h.items.length ? `${h.items.length} ej.` : ""}</span>
+        </button>
+        ${open ? `<div class="hdetail">
+          ${h.items.length ? `<ul class="hitems">${h.items.map((it) => `<li><span>${esc(it.name)}</span><span class="muted">${esc([it.sets, it.kg ? `${it.kg} kg` : ""].filter(Boolean).join(" · "))}</span></li>`).join("")}</ul>` : `<p class="muted small">Sin ejercicios apuntados.</p>`}
+          ${h.notes ? `<p class="small">Notas: ${esc(h.notes)}</p>` : ""}
+          <div class="row-btns"><button class="btn small-btn" data-edit="${esc(h.uid)}"><ha-icon icon="mdi:pencil"></ha-icon>Editar</button><button class="btn small-btn danger" data-delsession="${esc(h.uid)}"><ha-icon icon="mdi:delete-outline"></ha-icon>Borrar</button></div>
+        </div>` : ""}
+      </li>`;
+    }).join("")}</ul>${s.history.length > limit ? `<button class="btn more" data-act="more-hist">Ver más</button>` : ""}` : `<div class="empty"><ha-icon icon="mdi:history"></ha-icon><p>Aún no hay sesiones.</p><p class="muted">Cuando guardes una desde <a href="#" data-tab-link="hoy">Hoy</a>, aparecerá aquí.</p></div>`;
+
+    return `<div class="prog">
+      ${tiles}
+      <div class="prog-grid">
+        ${chart}
+        <section class="panel"><h3>Sesiones recientes</h3>${list}</section>
+      </div>
+    </div>`;
+  }
+
+  _renderEditor() {
+    const e = this._state.edit;
+    return `<div class="overlay" data-act="close-edit"></div>
+      <div class="picker editor" role="dialog" aria-label="Editar sesión">
+        <div class="picker-head"><h3>Editar sesión</h3><button class="btn small-btn" data-act="close-edit">Cancelar</button></div>
+        <div class="editor-body">
+          <label class="field"><span>Título</span><input data-ef="summary" value="${esc(e.summary)}"></label>
+          <div class="field-row">
+            <label class="field"><span>Fecha</span><input type="date" data-ef="date" value="${esc(e.date)}"></label>
+            <label class="field"><span>Hora</span><input type="time" data-ef="time" value="${esc(e.time)}"></label>
+            <label class="field"><span>Minutos</span><input type="number" min="1" inputmode="numeric" data-ef="minutes" value="${esc(e.minutes)}"></label>
+          </div>
+          ${e.items.length ? `<div class="field"><span>Ejercicios</span>
+            <ul class="eitems"><li class="ehead"><span></span><span>Series</span><span>kg</span><span></span></li>${e.items.map((it, k) => `<li>
+              <span class="pname">${esc(it.name)}</span>
+              <input data-ei="${k}" data-eik="sets" value="${esc(it.sets)}" aria-label="Series">
+              <input data-ei="${k}" data-eik="kg" value="${esc(it.kg)}" inputmode="decimal" placeholder="kg" aria-label="Peso en kg">
+              <button class="icon" data-eidel="${k}" aria-label="Quitar"><ha-icon icon="mdi:close"></ha-icon></button>
+            </li>`).join("")}</ul></div>` : ""}
+          <label class="field"><span>Notas</span><textarea data-ef="notes" rows="2">${esc(e.notes)}</textarea></label>
+        </div>
+        <button class="btn primary" data-act="save-edit" ${this._state.saving ? "disabled" : ""}>${this._state.saving ? "Guardando…" : "Guardar cambios"}</button>
+      </div>`;
+  }
+
+  async _saveEdit() {
+    const s = this._state, e = s.edit;
+    const [y, mo, d] = e.date.split("-").map(Number);
+    const [hh, mm] = (e.time || "00:00").split(":").map(Number);
+    if (!y || !mo || !d) { this._toast("Pon una fecha válida"); return; }
+    const start = new Date(y, mo - 1, d, hh || 0, mm || 0);
+    const end = new Date(start.getTime() + Math.max(1, parseInt(e.minutes, 10) || 1) * 60000);
+    const lines = e.items.map((it) => [it.name, it.sets, it.kg ? `${String(it.kg).replace(",", ".")} kg` : ""].filter(Boolean).join(" | "));
+    if (e.notes.trim()) lines.push("", `Notas: ${e.notes.trim()}`);
+    s.saving = true; this._render();
+    try {
+      await this._hass.callWS({
+        type: "calendar/event/update", entity_id: this._config.history_calendar, uid: e.uid,
+        event: { summary: e.summary.trim() || "Sesión", dtstart: isoLocal(start), dtend: isoLocal(end), description: lines.join("\n") },
+      });
+      s.edit = null; s.saving = false;
+      this._historyChanged = true;
+      await this._loadProgress();
+      this._toast("Sesión actualizada");
+    } catch (err) {
+      s.saving = false; this._render();
+      this._toast(`No se pudo guardar: ${err && err.message ? err.message : err}`, 5000);
+    }
+  }
+
+  async _deleteSession(uid) {
+    const s = this._state, h = s.history.find((x) => x.uid === uid);
+    if (!h || !window.confirm(`¿Borrar "${h.summary}" del ${h.start.getDate()} ${MONTHS[h.start.getMonth()]}? No se puede deshacer.`)) return;
+    try {
+      await this._hass.callWS({ type: "calendar/event/delete", entity_id: this._config.history_calendar, uid });
+      s.openSession = null;
+      this._historyChanged = true;
+      await this._loadProgress();
+      this._toast("Sesión borrada");
+    } catch (err) {
+      this._toast(`No se pudo borrar: ${err && err.message ? err.message : err}`, 5000);
+    }
+  }
+
   // ---------- vista ----------
 
   _render() {
@@ -263,7 +438,7 @@ class EntrenosCard extends HTMLElement {
     let body;
     if (this._tab === "hoy") body = this._renderHoy();
     else if (this._tab === "plan") body = this._renderPlan();
-    else body = `<div class="empty"><ha-icon icon="mdi:chart-bar"></ha-icon><p>Aquí verás tus cifras e historial.</p><p class="muted">Llega en la siguiente fase.</p></div>`;
+    else body = this._renderProgreso();
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>
       <ha-card>
         <header>
@@ -274,6 +449,7 @@ class EntrenosCard extends HTMLElement {
         <div class="body">${body}</div>
       </ha-card>
       ${s.picker ? this._renderPicker() : ""}
+      ${s.edit ? this._renderEditor() : ""}
       ${s.toast ? `<div class="toast">${esc(s.toast)}</div>` : ""}`;
     this._bind();
     if (focus) {
@@ -424,6 +600,10 @@ class EntrenosCard extends HTMLElement {
       else if (a === "cancel") { s.form = null; this._render(); }
       else if (a === "save") this._saveSession(s.form.kind);
       else if (a === "close-picker") { s.picker = null; this._render(); }
+      else if (a === "reload-prog") this._loadProgress();
+      else if (a === "more-hist") { s.histLimit = (s.histLimit || 10) + 20; this._render(); }
+      else if (a === "close-edit") { s.edit = null; this._render(); }
+      else if (a === "save-edit") this._saveEdit();
       else if (a === "create") {
         const name = s.picker.q.trim();
         const group = root.querySelector("[data-newgroup]").value;
@@ -472,6 +652,19 @@ class EntrenosCard extends HTMLElement {
       this._toast(`Copiado al ${WEEK[to]}`);
     });
 
+    // Progreso
+    on("[data-open]", "click", (b) => { s.openSession = s.openSession === b.dataset.open ? null : b.dataset.open; this._render(); });
+    on("[data-delsession]", "click", (b) => this._deleteSession(b.dataset.delsession));
+    on("[data-edit]", "click", (b) => {
+      const h = s.history.find((x) => x.uid === b.dataset.edit);
+      if (!h) return;
+      s.edit = { uid: h.uid, summary: h.summary, date: ymd(h.start), time: `${pad(h.start.getHours())}:${pad(h.start.getMinutes())}`, minutes: String(h.minutes || 60), notes: h.notes, items: h.items.map((it) => ({ ...it })) };
+      this._render();
+    });
+    on("[data-ef]", "input", (inp) => { s.edit[inp.dataset.ef] = inp.value; });
+    on("[data-ei]", "input", (inp) => { s.edit.items[Number(inp.dataset.ei)][inp.dataset.eik] = inp.value; });
+    on("[data-eidel]", "click", (b) => { s.edit.items.splice(Number(b.dataset.eidel), 1); this._render(); });
+
     // Catálogo
     on("[data-q]", "input", (inp) => { s.picker.q = inp.value; this._render(); });
     on("[data-group]", "click", (b) => { s.picker.group = b.dataset.group; this._render(); });
@@ -485,8 +678,10 @@ class EntrenosCard extends HTMLElement {
   _switchTab(t) {
     this._tab = t;
     this._state.picker = null;
+    this._state.edit = null;
     if (t === "plan" && !this._state.week) this._loadWeek();
-    if (t === "hoy" && this._planChanged) { this._planChanged = false; this._load(); return; }
+    if (t === "progreso") { this._loadProgress(); return; }
+    if (t === "hoy" && (this._planChanged || this._historyChanged)) { this._planChanged = false; this._historyChanged = false; this._load(); return; }
     this._render();
   }
 }
@@ -600,6 +795,45 @@ const STYLE = `
   .toast { position: fixed; z-index: 20; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 10px 16px; border-radius: 10px; background: var(--primary-text-color); color: var(--card-background-color, #fff); font-size: 14px; box-shadow: 0 4px 12px rgba(0,0,0,.3); }
 
   /* Móvil: un día cada vez */
+  /* Progreso */
+  .prog { display: flex; flex-direction: column; gap: 16px; }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .tile { border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; }
+  .tl { font-size: 13px; color: var(--secondary-text-color); }
+  .tv { font-size: 30px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .tv small { font-size: 16px; font-weight: 400; color: var(--secondary-text-color); }
+  .ts { font-size: 12px; color: var(--secondary-text-color); }
+  .prog-grid { display: grid; gap: 16px; }
+  .small { font-size: 13px; margin: 0; }
+  .chart { margin-top: 16px; }
+  .plot { position: relative; height: 150px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; align-items: end; border-bottom: 1px solid var(--divider-color); }
+  .col { position: relative; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; cursor: default; }
+  .col:hover .b { filter: brightness(1.15); }
+  .b { width: min(100%, 28px); background: var(--primary-color); opacity: .55; border-radius: 4px 4px 0 0; min-height: 0; }
+  .b.cur { opacity: 1; }
+  .val { font-size: 12px; font-weight: 600; margin-bottom: 2px; }
+  .goal { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--secondary-text-color); opacity: .7; pointer-events: none; }
+  .goal span { position: absolute; right: 0; top: -16px; font-size: 11px; color: var(--secondary-text-color); }
+  .xl { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin-top: 4px; }
+  .xl span { font-size: 10px; color: var(--secondary-text-color); text-align: center; white-space: nowrap; overflow: visible; }
+  ul.hist { list-style: none; margin: 8px 0 0; padding: 0; }
+  ul.hist > li { border-bottom: 1px solid var(--divider-color); }
+  ul.hist > li:last-child { border-bottom: none; }
+  .hrow { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; background: none; border: none; color: inherit; font: inherit; text-align: left; padding: 10px 0; cursor: pointer; }
+  .hmain { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .hname { font-size: 15px; }
+  .hdetail { padding: 0 0 12px; display: flex; flex-direction: column; gap: 8px; }
+  ul.hitems { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+  ul.hitems li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; }
+  .row-btns { display: flex; gap: 8px; }
+  .btn.danger { color: var(--error-color, #db4437); }
+  .editor-body { flex: 1; overflow: auto; }
+  .field-row { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 8px; }
+  ul.eitems { list-style: none; margin: 0; padding: 0; color: var(--primary-text-color); }
+  ul.eitems li { display: grid; grid-template-columns: 1fr 72px 64px 24px; gap: 6px; align-items: center; padding: 4px 0; }
+  ul.eitems li.ehead { font-size: 12px; color: var(--secondary-text-color); padding: 0; text-align: center; }
+  .btn.more { width: 100%; margin-top: 8px; padding: 10px; font-size: 14px; }
+  ul.eitems input { padding: 6px; font-size: 14px; text-align: center; }
   @container (max-width: 759px) {
     .days .day { display: none; }
     ${WEEK.map((_, i) => `.plan:has(.chip[data-pday="${i}"].on) .day[data-day="${i}"] { display: flex; }`).join("\n    ")}
@@ -607,6 +841,11 @@ const STYLE = `
 
   /* Pantalla ancha (PC, tablet en horizontal) */
   @container (min-width: 760px) {
+    .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .prog-grid { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); align-items: start; }
+    .plot { height: 200px; gap: 8px; }
+    .xl { gap: 8px; }
+    .xl span { font-size: 11px; }
     .body { padding: 20px 24px 24px; }
     .tabs { justify-content: flex-start; padding: 0 16px; gap: 8px; }
     .tab { flex: none; padding: 16px 20px 13px; }
